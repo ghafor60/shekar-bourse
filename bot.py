@@ -1,177 +1,571 @@
 
 import os
-import requests
+import time
 import logging
+import requests
 from datetime import datetime
+
+# ==========================================
+# تنظیمات اصلی
+# ==========================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
 
-API_URL = "https://cdn.tsetmc.com/api/ClosingPrice/GetMarketWatch"
+BASE_URL = "https://cdn.tsetmc.com/api"
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
+    ),
     "Accept": "application/json",
     "Referer": "https://www.tsetmc.com/"
 }
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
+)
 
+session = requests.Session()
+session.headers.update(HEADERS)
+
+# ==========================================
+# ارسال پیام تلگرام
+# ==========================================
 
 def send_telegram(message):
     if not BOT_TOKEN or not CHAT_ID:
-        logging.error("Telegram secrets are missing")
+        logging.error("BOT_TOKEN or CHAT_ID is missing")
         return False
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 
     try:
-        response = requests.post(
+        response = session.post(
             url,
-            data={"chat_id": CHAT_ID, "text": message},
-            timeout=30
+            json={
+                "chat_id": CHAT_ID,
+                "text": message,
+                "disable_web_page_preview": True
+            },
+            timeout=20
         )
+
         response.raise_for_status()
+        result = response.json()
+
+        if not result.get("ok"):
+            logging.error("Telegram rejected the message: %s", result)
+            return False
+
         return True
-    except requests.RequestException as error:
-        logging.error("Telegram error: %s", error)
+
+    except Exception:
+        logging.exception("Telegram sending failed")
         return False
 
 
-def number(row, *keys):
-    for key in keys:
-        value = row.get(key)
-        try:
-            if value not in (None, "", "-"):
-                return float(value)
-        except (ValueError, TypeError):
-            pass
-    return 0.0
+# ==========================================
+# دریافت اطلاعات از TSETMC
+# ==========================================
+
+def get_json(path, params=None):
+    url = f"{BASE_URL}/{path}"
+
+    response = session.get(
+        url,
+        params=params,
+        timeout=30
+    )
+
+    response.raise_for_status()
+
+    return response.json()
+
+
+def number(value, default=0):
+    try:
+        if value is None or value == "-":
+            return default
+        return float(value)
+    except (ValueError, TypeError):
+        return default
+
+
+def get_field(row, *names, default=0):
+    for name in names:
+        if name in row and row[name] is not None:
+            return row[name]
+    return default
 
 
 def get_market_data():
     params = [
-        ("market", "0"),
+        ("market", 0),
         ("industrialGroup", ""),
-        *[(f"paperTypes[{i}]", str(i + 1)) for i in range(9)],
-        ("showTraded", "true"),
-        ("withBestLimits", "false"),
-        ("hEven", "0"),
-        ("RefID", "0")
+        ("withBestLimits", "true"),
+        ("showTraded", "false"),
+        ("hEven", 0),
+        ("RefID", 0),
     ]
 
-    response = requests.get(
-        API_URL,
-        params=params,
-        headers=HEADERS,
-        timeout=40
+    for i in range(9):
+        params.append((f"paperTypes[{i}]", i + 1))
+
+    data = get_json(
+        "ClosingPrice/GetMarketWatch",
+        params=params
     )
-    response.raise_for_status()
 
-    data = response.json()
-    rows = data.get("marketwatch", [])
+    if isinstance(data, dict):
+        rows = data.get("marketwatch", [])
+    elif isinstance(data, list):
+        rows = data
+    else:
+        rows = []
 
-    if not isinstance(rows, list) or not rows:
-        raise ValueError("Market data is empty or unavailable")
+    if not isinstance(rows, list):
+        raise ValueError("Unexpected marketwatch response format")
 
-    return rows
+    logging.info("Received %s market records", len(rows))
 
-
-def analyze_market(rows):
-    stocks = []
+    symbols = []
 
     for row in rows:
-        symbol = (
-            row.get("lVal18AFC")
-            or row.get("lVal30")
-            or "نامشخص"
-        )
-
-        last_price = number(row, "pDrCotVal", "pl")
-        yesterday = number(row, "priceYesterday", "py")
-        volume = number(row, "qTotTran5J")
-        value = number(row, "qTotCap")
-        base_volume = number(row, "baseVol")
-
-        if last_price <= 0 or volume <= 0:
+        if not isinstance(row, dict):
             continue
 
-        change = 0
+        symbol = str(
+            get_field(row, "lVal18AFC", "lVal18", default="")
+        ).strip()
+
+        last = number(
+            get_field(row, "pDrCotVal", "pl")
+        )
+
+        yesterday = number(
+            get_field(row, "priceYesterday", "py")
+        )
+
+        volume = number(
+            get_field(row, "qTotTran5J", "tvol")
+        )
+
+        value = number(
+            get_field(row, "qTotCap", "tval")
+        )
+
+        base_volume = number(
+            get_field(row, "baseVol", "bvol")
+        )
+
+        close = number(
+            get_field(row, "pClosing", "pc")
+        )
+
+        count = number(
+            get_field(row, "zTotTran", "tno")
+        )
+
+        if not symbol or last <= 0 or volume <= 0:
+            continue
+
         if yesterday > 0:
-            change = (last_price / yesterday - 1) * 100
+            change = ((last - yesterday) / yesterday) * 100
+        else:
+            change = 0
 
-        base_ratio = 0
-        if base_volume > 0:
-            base_ratio = volume / base_volume
+        volume_ratio = (
+            volume / base_volume
+            if base_volume > 0 else 0
+        )
 
-        stocks.append({
+        symbols.append({
             "symbol": symbol,
-            "price": last_price,
+            "last": last,
+            "close": close,
+            "yesterday": yesterday,
             "change": change,
             "volume": volume,
             "value": value,
-            "base_ratio": base_ratio
+            "base_volume": base_volume,
+            "volume_ratio": volume_ratio,
+            "count": count,
+            "insCode": str(row.get("insCode", "")),
+            "raw": row
         })
 
-    return stocks
+    logging.info("Valid traded symbols: %s", len(symbols))
+
+    return symbols
 
 
-def create_report(stocks):
-    stocks.sort(key=lambda x: x["value"], reverse=True)
+# ==========================================
+# دریافت اطلاعات حقیقی و حقوقی
+# ==========================================
 
-    lines = [
-        "🔎 شکارچی بورس ایران",
-        "📊 گزارش دیده‌بان بازار",
-        datetime.now().strftime("%Y-%m-%d %H:%M"),
-        f"تعداد نمادهای دریافت‌شده: {len(stocks)}",
-        "",
-        "🏆 ۱۰ نماد برتر از نظر ارزش معامله:"
-    ]
+def get_client_types():
+    try:
+        data = get_json("ClientType/GetClientTypeAll")
 
-    for stock in stocks[:10]:
-        change = stock["change"]
-        sign = "+" if change > 0 else ""
+        rows = []
 
-        lines.append(
-            f"\n🔹 {stock['symbol']}"
-            f"\nقیمت آخرین معامله: {stock['price']:,.0f}"
-            f"\nتغییر قیمت: {sign}{change:.2f}%"
-            f"\nحجم معامله: {stock['volume']:,.0f}"
-            f"\nارزش معامله: {stock['value'] / 1e13:.2f} همت"
-            f"\nنسبت حجم به حجم مبنا: "
-            f"{stock['base_ratio']:.2f}"
+        if isinstance(data, dict):
+            rows = data.get("clientTypeAllDto", [])
+
+        elif isinstance(data, list):
+            rows = data
+
+        result = {}
+
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+
+            code = str(
+                get_field(row, "insCode", "inscode", default="")
+            )
+
+            if not code:
+                continue
+
+            buy_individual = number(
+                row.get("buy_I_Volume")
+            )
+
+            sell_individual = number(
+                row.get("sell_I_Volume")
+            )
+
+            buy_legal = number(
+                row.get("buy_N_Volume")
+            )
+
+            sell_legal = number(
+                row.get("sell_N_Volume")
+            )
+
+            result[code] = {
+                "buy_individual": buy_individual,
+                "sell_individual": sell_individual,
+                "buy_legal": buy_legal,
+                "sell_legal": sell_legal,
+                "net_individual": (
+                    buy_individual - sell_individual
+                ),
+                "buy_count": number(
+                    row.get("buy_CountI")
+                ),
+                "sell_count": number(
+                    row.get("sell_CountI")
+                )
+            }
+
+        logging.info(
+            "Client type records: %s",
+            len(result)
         )
 
-    lines.extend([
-        "",
-        "⚠️ این گزارش به‌تنهایی سیگنال خرید نیست.",
-        "حجم نسبت به حجم مبنا، معادل حجم مشکوک تاریخی نیست."
-    ])
+        return result
+
+    except Exception:
+        logging.exception("Client type data unavailable")
+        return {}
+
+
+# ==========================================
+# بررسی سفارش های خرید و فروش
+# ==========================================
+
+def get_order_book(ins_code):
+    if not ins_code:
+        return None
+
+    try:
+        data = get_json(f"BestLimits/{ins_code}")
+
+        if isinstance(data, dict):
+            rows = data.get("bestLimits", [])
+        elif isinstance(data, list):
+            rows = data
+        else:
+            rows = []
+
+        if not isinstance(rows, list):
+            return None
+
+        buy_volume = 0
+        sell_volume = 0
+
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+
+            buy_volume += number(
+                get_field(
+                    row,
+                    "qTitMeDem",
+                    "qd"
+                )
+            )
+
+            sell_volume += number(
+                get_field(
+                    row,
+                    "qTitMeOf",
+                    "qo"
+                )
+            )
+
+        return {
+            "buy_volume": buy_volume,
+            "sell_volume": sell_volume
+        }
+
+    except Exception:
+        logging.warning(
+            "Order book unavailable for %s",
+            ins_code
+        )
+        return None
+
+
+# ==========================================
+# تحلیل و شناسایی فرصت ها
+# ==========================================
+
+def analyze_market(symbols, client_data):
+
+    alerts = []
+
+    for item in symbols:
+
+        symbol = item["symbol"]
+        change = item["change"]
+        volume_ratio = item["volume_ratio"]
+        value = item["value"]
+
+        signals = []
+        score = 0
+
+        # 1. افزایش حجم نسبت به حجم مبنا
+        if volume_ratio >= 2:
+            signals.append(
+                f"افزایش حجم: {volume_ratio:.1f} برابر حجم مبنا"
+            )
+            score += 2
+
+        if volume_ratio >= 4:
+            signals.append("حجم بسیار بالا")
+            score += 1
+
+        # 2. افزایش قیمت همراه با حجم
+        if change >= 2 and volume_ratio >= 1.5:
+            signals.append("افزایش قیمت همراه با حجم")
+            score += 2
+
+        # 3. افت قیمت با حجم بالا
+        if change <= -2 and volume_ratio >= 2:
+            signals.append("فشار فروش غیرعادی")
+            score += 1
+
+        # 4. کاهش فشار فروش احتمالی
+        if -1.5 <= change <= 1.5 and volume_ratio >= 2:
+            signals.append("ثبات قیمت با حجم بالا؛ احتمال جذب عرضه")
+            score += 2
+
+        # 5. بررسی ورود و خروج پول حقیقی
+        client = client_data.get(item["insCode"])
+
+        if client:
+            net = client["net_individual"]
+
+            if net > 0:
+                signals.append(
+                    f"ورود پول حقیقی: {net:,.0f} سهم"
+                )
+                score += 2
+
+            elif net < 0:
+                signals.append(
+                    f"خروج پول حقیقی: {abs(net):,.0f} سهم"
+                )
+
+            # قدرت خریدار حقیقی
+            buy_count = client["buy_count"]
+            sell_count = client["sell_count"]
+
+            if buy_count > 0 and sell_count > 0:
+                buy_power = (
+                    client["buy_individual"] / buy_count
+                )
+
+                sell_power = (
+                    client["sell_individual"] / sell_count
+                )
+
+                if sell_power > 0:
+                    power_ratio = buy_power / sell_power
+
+                    if power_ratio >= 2:
+                        signals.append(
+                            f"قدرت خریدار حقیقی: {power_ratio:.1f}"
+                        )
+                        score += 2
+
+        # 6. بررسی دفتر سفارش برای نمادهای مهم
+        order_book = None
+
+        if score >= 2 and item["insCode"]:
+            order_book = get_order_book(
+                item["insCode"]
+            )
+
+            time.sleep(0.3)
+
+        if order_book:
+            buy_q = order_book["buy_volume"]
+            sell_q = order_book["sell_volume"]
+
+            if buy_q > 0 and sell_q > 0:
+                ratio = buy_q / sell_q
+
+                if ratio >= 2:
+                    signals.append(
+                        "تقاضای سفارش‌ها بیشتر از عرضه است"
+                    )
+                    score += 1
+
+                elif ratio <= 0.5:
+                    signals.append(
+                        "عرضه سفارش‌ها بیشتر از تقاضاست"
+                    )
+
+        # 7. تولید هشدار
+        if signals and score >= 2:
+
+            alerts.append({
+                "symbol": symbol,
+                "last": item["last"],
+                "change": change,
+                "volume": item["volume"],
+                "value": value,
+                "score": score,
+                "signals": signals
+            })
+
+    alerts.sort(
+        key=lambda x: x["score"],
+        reverse=True
+    )
+
+    return alerts
+
+
+# ==========================================
+# ساخت گزارش تلگرام
+# ==========================================
+
+def create_report(symbols, alerts):
+
+    now = datetime.now().strftime(
+        "%Y-%m-%d  %H:%M"
+    )
+
+    total_value = sum(
+        item["value"] for item in symbols
+    )
+
+    lines = [
+        "🎯 شکارچی بورس ایران",
+        "━━━━━━━━━━━━━━━━",
+        f"🕒 زمان: {now}",
+        f"📊 تعداد نمادهای معامله‌شده: {len(symbols)}",
+        f"💰 ارزش معاملات ثبت‌شده: {total_value:,.0f}",
+        f"🚨 تعداد هشدارها: {len(alerts)}",
+        "━━━━━━━━━━━━━━━━"
+    ]
+
+    if not alerts:
+        lines.append(
+            "در این نوبت سیگنال قابل توجهی شناسایی نشد."
+        )
+
+    for item in alerts[:20]:
+
+        lines.extend([
+            "",
+            f"🔔 نماد: {item['symbol']}",
+            f"💵 آخرین قیمت: {item['last']:,.0f}",
+            f"📈 تغییر قیمت: {item['change']:.2f}%",
+            f"📦 حجم معاملات: {item['volume']:,.0f}",
+            f"⭐ امتیاز هشدار: {item['score']}",
+            "نشانه‌ها:"
+        ])
+
+        for signal in item["signals"]:
+            lines.append(f"▫️ {signal}")
+
+        lines.append("━━━━━━━━━━━━━━━━")
+
+    lines.append(
+        "⚠️ هشدارها صرفاً برای بررسی بیشتر هستند؛ "
+        "سیگنال قطعی خرید یا فروش نیستند."
+    )
 
     return "\n".join(lines)
 
 
+# ==========================================
+# اجرای اصلی ربات
+# ==========================================
+
 def main():
-    logging.info("Starting Shekar Bourse")
+
+    logging.info("Pump Hunter started")
 
     try:
-        rows = get_market_data()
-        stocks = analyze_market(rows)
 
-        if not stocks:
-            raise ValueError("No valid traded symbols found")
+        if not BOT_TOKEN or not CHAT_ID:
+            raise ValueError(
+                "BOT_TOKEN or CHAT_ID is not configured"
+            )
 
-        report = create_report(stocks)
-        send_telegram(report)
+        symbols = get_market_data()
 
-        logging.info("Market scan completed: %s symbols", len(stocks))
+        if not symbols:
+            raise ValueError(
+                "Market API returned no valid traded symbols. "
+                "Check API response, market status or network."
+            )
+
+        client_data = get_client_types()
+
+        alerts = analyze_market(
+            symbols,
+            client_data
+        )
+
+        report = create_report(
+            symbols,
+            alerts
+        )
+
+        if not send_telegram(report):
+            logging.error("Report was not delivered to Telegram")
+            raise RuntimeError("Telegram delivery failed")
+
+        logging.info("Market scan completed successfully")
 
     except Exception as error:
+
         logging.exception("Market scan failed")
 
         send_telegram(
-            "⚠️ خطا در دریافت اطلاعات بورس تهران\n"
-            f"علت: {str(error)[:500]}"
+            "⚠️ خطا در ربات شکارچی بورس\n"
+            f"علت: {str(error)[:800]}"
         )
 
 
