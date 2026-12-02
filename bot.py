@@ -101,35 +101,48 @@ def get_field(row, *names, default=0):
     return default
 
 
+
 def get_market_data():
-    params = [
-        ("market", 0),
-        ("industrialGroup", ""),
-        ("withBestLimits", "true"),
-        ("showTraded", "false"),
-        ("hEven", 0),
-        ("RefID", 0),
-    ]
+    url = f"{BASE_URL}/ClosingPrice/GetMarketWatch"
+
+    params = {
+        "market": 0,
+        "industrialGroup": "",
+        "withBestLimits": "false",
+        "showTraded": "false",
+        "hEven": 0,
+        "RefID": 0,
+    }
 
     for i in range(9):
-        params.append((f"paperTypes[{i}]", i + 1))
+        params[f"paperTypes[{i}]"] = i + 1
 
-    data = get_json(
-        "ClosingPrice/GetMarketWatch",
-        params=params
+    response = session.get(
+        url,
+        params=params,
+        timeout=40
     )
 
+    logging.info("TSETMC HTTP STATUS: %s", response.status_code)
+    logging.info("TSETMC RESPONSE SIZE: %s", len(response.text))
+    logging.info("TSETMC RESPONSE SAMPLE: %s", response.text[:1500])
+
+    response.raise_for_status()
+
+    data = response.json()
+
     if isinstance(data, dict):
+        logging.info("TSETMC RESPONSE KEYS: %s", list(data.keys()))
         rows = data.get("marketwatch", [])
     elif isinstance(data, list):
         rows = data
     else:
-        rows = []
+        raise ValueError("Unexpected TSETMC response type")
 
-    if not isinstance(rows, list):
-        raise ValueError("Unexpected marketwatch response format")
+    logging.info("RAW MARKET RECORDS: %s", len(rows))
 
-    logging.info("Received %s market records", len(rows))
+    if rows:
+        logging.info("FIRST MARKET RECORD: %s", rows[0])
 
     symbols = []
 
@@ -137,49 +150,21 @@ def get_market_data():
         if not isinstance(row, dict):
             continue
 
-        symbol = str(
-            get_field(row, "lVal18AFC", "lVal18", default="")
-        ).strip()
+        symbol = str(row.get("lVal18AFC", "")).strip()
+        last = number(row.get("pDrCotVal"))
+        volume = number(row.get("qTotTran5J"))
+        yesterday = number(row.get("priceYesterday"))
+        base_volume = number(row.get("baseVol"))
+        close = number(row.get("pClosing"))
+        value = number(row.get("qTotCap"))
+        count = number(row.get("zTotTran"))
 
-        last = number(
-            get_field(row, "pDrCotVal", "pl")
-        )
-
-        yesterday = number(
-            get_field(row, "priceYesterday", "py")
-        )
-
-        volume = number(
-            get_field(row, "qTotTran5J", "tvol")
-        )
-
-        value = number(
-            get_field(row, "qTotCap", "tval")
-        )
-
-        base_volume = number(
-            get_field(row, "baseVol", "bvol")
-        )
-
-        close = number(
-            get_field(row, "pClosing", "pc")
-        )
-
-        count = number(
-            get_field(row, "zTotTran", "tno")
-        )
-
-        if not symbol or last <= 0 or volume <= 0:
+        if not symbol:
             continue
 
-        if yesterday > 0:
-            change = ((last - yesterday) / yesterday) * 100
-        else:
-            change = 0
-
-        volume_ratio = (
-            volume / base_volume
-            if base_volume > 0 else 0
+        change = (
+            ((last - yesterday) / yesterday) * 100
+            if yesterday > 0 else 0
         )
 
         symbols.append({
@@ -191,20 +176,18 @@ def get_market_data():
             "volume": volume,
             "value": value,
             "base_volume": base_volume,
-            "volume_ratio": volume_ratio,
+            "volume_ratio": (
+                volume / base_volume if base_volume > 0 else 0
+            ),
             "count": count,
             "insCode": str(row.get("insCode", "")),
             "raw": row
         })
 
-    logging.info("Valid traded symbols: %s", len(symbols))
+    logging.info("VALID SYMBOLS FOUND: %s", len(symbols))
 
     return symbols
 
-
-# ==========================================
-# دریافت اطلاعات حقیقی و حقوقی
-# ==========================================
 
 def get_client_types():
     try:
