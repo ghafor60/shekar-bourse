@@ -1,715 +1,636 @@
 
 import os
+import json
 import time
 import logging
-from datetime import datetime
-from typing import Any
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
 
 import requests
 
-# ==========================================
 # SHEKAR-BOURSE | شکارچی بورس ایران
-# ==========================================
+# Data source: unofficial public TSETMC CDN API.
+# No Codal, no old.tsetmc.com, no paid server.
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("CHAT_ID", "").strip()
 
-MARKET_URL = "https://old.tsetmc.com/tsev2/data/MarketWatchInit.aspx"
-CLIENT_URL = "https://old.tsetmc.com/tsev2/data/ClientTypeAll.aspx"
+API_HOSTS = [
+    "https://cdn.tsetmc.com",
+    "https://cdn10.tsetmc.com",
+]
 
-TIMEOUT = 45
-MAX_MESSAGE = 3900
+MARKET_PATH = (
+    "/api/ClosingPrice/GetMarketWatch"
+    "?market=0&paperTypes[0]=1&paperTypes[1]=2&paperTypes[2]=3"
+    "&paperTypes[3]=4&paperTypes[4]=5&paperTypes[5]=6"
+    "&paperTypes[6]=7&paperTypes[7]=8&paperTypes[8]=9"
+    "&withBestLimits=true&hEven=0&RefID=0"
+)
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
-    ),
-    "Accept": "*/*",
-    "Referer": "https://www.tsetmc.com/",
-}
+CLIENT_TYPE_PATH = "/api/ClientType/GetClientTypeAll"
+
+STATE_FILE = Path("state.json")
+TIMEOUT = (12, 25)
+MAX_TELEGRAM = 3900
+MIN_VALUE_RIAL = 2_000_000_000
+VOLUME_MULTIPLIER = 2.0
+QUEUE_DROP_RATIO = 0.40
+ACTOR_RATIO = 2.0
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
+    format="%(asctime)s %(levelname)s %(message)s"
 )
 
 session = requests.Session()
-session.headers.update(HEADERS)
+session.headers.update({
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 Chrome/124.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
+    "Referer": "https://www.tsetmc.com/",
+    "Connection": "keep-alive",
+})
 
 
-# ==========================================
-# تبدیل اعداد
-# ==========================================
+def telegram(text):
+    if not BOT_TOKEN or not CHAT_ID:
+        logging.error("BOT_TOKEN or CHAT_ID is missing.")
+        return False
 
-def to_int(value: Any, default=0):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+
     try:
-        value = str(value).strip().replace(",", "")
-        if not value or value == "-":
-            return default
-        return int(float(value))
-    except (ValueError, TypeError, OverflowError):
-        return default
+        response = requests.post(
+            url,
+            json={
+                "chat_id": CHAT_ID,
+                "text": text[:MAX_TELEGRAM],
+                "disable_web_page_preview": True,
+            },
+            timeout=20,
+        )
+        response.raise_for_status()
+        return response.json().get("ok", False)
+
+    except Exception:
+        logging.exception("Telegram send failed")
+        return False
 
 
-# ==========================================
-# دریافت اطلاعات متنی
-# ==========================================
+def load_state():
+    try:
+        if STATE_FILE.exists():
+            return json.loads(
+                STATE_FILE.read_text(encoding="utf-8")
+            )
+    except Exception:
+        logging.exception("Could not read state file")
 
-def get_text(url, params=None):
-    response = session.get(
-        url,
-        params=params,
-        timeout=TIMEOUT
+    return {
+        "symbols": {},
+        "last_source_error_notice": 0
+    }
+
+
+def save_state(state):
+    STATE_FILE.write_text(
+        json.dumps(
+            state,
+            ensure_ascii=False,
+            separators=(",", ":")
+        ),
+        encoding="utf-8",
     )
 
-    logging.info(
-        "HTTP STATUS: %s",
-        response.status_code
+
+def get_json(path):
+    errors = []
+
+    for host in API_HOSTS:
+        url = host + path
+
+        for attempt in range(2):
+            try:
+                response = session.get(
+                    url,
+                    timeout=TIMEOUT
+                )
+                response.raise_for_status()
+
+                data = response.json()
+
+                if not isinstance(data, dict):
+                    raise ValueError(
+                        "Unexpected JSON response type"
+                    )
+
+                return data, host
+
+            except Exception as exc:
+                errors.append(
+                    f"{host}: {type(exc).__name__}: {exc}"
+                )
+                time.sleep(1.5 * (attempt + 1))
+
+    raise RuntimeError(
+        "All TSETMC API hosts failed. "
+        + " | ".join(errors)
     )
 
-    response.raise_for_status()
 
-    for encoding in ("utf-8-sig", "cp1256"):
+def unwrap(payload, preferred_keys):
+    for key in preferred_keys:
+        value = payload.get(key)
+
+        if isinstance(value, list):
+            return value
+
+        if isinstance(value, dict):
+            for nested in value.values():
+                if isinstance(nested, list):
+                    return nested
+
+    for value in payload.values():
+        if isinstance(value, list):
+            return value
+
+    return []
+
+
+def number(row, *keys):
+    for key in keys:
+        value = row.get(key)
+
+        if value is None:
+            continue
+
         try:
-            return response.content.decode(encoding)
-        except UnicodeDecodeError:
+            if isinstance(value, str):
+                value = value.replace(",", "").strip()
+
+            return float(value)
+
+        except (TypeError, ValueError):
             continue
 
-    return response.content.decode(
-        "utf-8",
-        errors="replace"
+    return 0.0
+
+
+def text_value(row, *keys):
+    for key in keys:
+        value = row.get(key)
+
+        if value not in (None, ""):
+            return str(value).strip()
+
+    return ""
+
+
+def normalise_symbol(value):
+    return value.replace("ي", "ی").replace("ك", "ک").strip()
+
+def parse_market_rows(payload):
+    rows = unwrap(
+        payload,
+        ["marketwatch", "marketWatch", "marketWatchData"]
     )
 
+    parsed = []
 
-# ==========================================
-# خواندن اطلاعات نمادها
-# ==========================================
-
-def parse_market_rows(raw_rows):
-
-    symbols = []
-
-    for raw_row in raw_rows.split(";"):
-
-        raw_row = raw_row.strip()
-
-        if not raw_row:
+    for row in rows:
+        if not isinstance(row, dict):
             continue
 
-        fields = raw_row.split(",")
-
-        if len(fields) < 26:
-            continue
-
-        ins_code = fields[0].strip()
-        symbol = fields[2].strip()
-        name = fields[3].strip()
-
-        last = to_int(fields[7])
-        close = to_int(fields[6])
-        trades = to_int(fields[8])
-        volume = to_int(fields[9])
-        value = to_int(fields[10])
-        yesterday = to_int(fields[13])
-        base_volume = to_int(fields[15])
-
-        if not ins_code or not symbol:
-            continue
-
-        if last <= 0 and close <= 0:
-            continue
-
-        reference_price = last if last > 0 else close
-
-        change = (
-            (reference_price - yesterday)
-            / yesterday * 100
-            if yesterday > 0 else 0
+        symbol = normalise_symbol(
+            text_value(row, "lVal18AFC", "symbol", "lVal30")
         )
 
-        symbols.append({
-            "ins_code": ins_code,
+        ins_code = text_value(row, "insCode", "inscode")
+
+        if not symbol or not ins_code:
+            continue
+
+        last_price = number(
+            row, "pDrCotVal", "pl", "lastPrice"
+        )
+
+        close_price = number(
+            row, "pClosing", "pc", "closingPrice"
+        )
+
+        yesterday = number(
+            row, "priceYesterday", "py", "yesterdayPrice"
+        )
+
+        volume = number(
+            row, "qTotTran5J", "volume", "qTotTran"
+        )
+
+        value = number(
+            row, "qTotCap", "value"
+        )
+
+        low = number(
+            row, "priceMin", "pMin"
+        )
+
+        high = number(
+            row, "priceMax", "pMax"
+        )
+
+        book = row.get(
+            "blDs",
+            row.get("bestLimits", [])
+        )
+
+        if isinstance(book, str):
+            try:
+                book = json.loads(book)
+            except Exception:
+                book = []
+
+        buy_queue = 0.0
+        sell_queue = 0.0
+
+        if isinstance(book, list):
+            for level in book:
+                if not isinstance(level, dict):
+                    continue
+
+                buy_queue += number(
+                    level,
+                    "qTitMeDem",
+                    "buyVolume",
+                    "demVolume"
+                )
+
+                sell_queue += number(
+                    level,
+                    "qTitMeOf",
+                    "sellVolume",
+                    "ofVolume"
+                )
+
+        parsed.append({
             "symbol": symbol,
-            "name": name,
-            "last": last,
-            "close": close,
+            "ins_code": ins_code,
+            "last": last_price,
+            "close": close_price,
             "yesterday": yesterday,
-            "change": change,
-            "trades": trades,
             "volume": volume,
             "value": value,
-            "base_volume": base_volume,
-            "volume_ratio": (
-                volume / base_volume
-                if base_volume > 0 else 0
-            )
+            "low": low,
+            "high": high,
+            "buy_queue": buy_queue,
+            "sell_queue": sell_queue,
+            "raw": row,
         })
 
-    return symbols
+    return parsed
 
 
-# ==========================================
-# خواندن پنج سطح سفارش
-# ==========================================
-
-def parse_order_book(raw_limits):
+def parse_client_rows(payload):
+    rows = unwrap(
+        payload,
+        ["clientTypeAllDto", "clientTypeAll", "clientType"]
+    )
 
     result = {}
 
-    for raw_row in raw_limits.split(";"):
-
-        if not raw_row.strip():
+    for row in rows:
+        if not isinstance(row, dict):
             continue
 
-        fields = raw_row.split(",")
-
-        if len(fields) < 8:
-            continue
-
-        ins_code = fields[0].strip()
-        level = to_int(fields[1])
-
-        buy_volume = to_int(fields[6])
-        sell_volume = to_int(fields[7])
+        ins_code = text_value(
+            row, "insCode", "inscode"
+        )
 
         if not ins_code:
             continue
 
-        if ins_code not in result:
-            result[ins_code] = {
-                "buy_total": 0,
-                "sell_total": 0,
-                "buy_level1": 0,
-                "sell_level1": 0
-            }
+        buy_i = number(
+            row,
+            "buy_I_Volume",
+            "buyIVolume",
+            "buy_I_Vol"
+        )
 
-        result[ins_code]["buy_total"] += buy_volume
-        result[ins_code]["sell_total"] += sell_volume
+        sell_i = number(
+            row,
+            "sell_I_Volume",
+            "sellIVolume",
+            "sell_I_Vol"
+        )
 
-        if level == 1:
-            result[ins_code]["buy_level1"] = buy_volume
-            result[ins_code]["sell_level1"] = sell_volume
+        buy_n = number(
+            row,
+            "buy_N_Volume",
+            "buyNVolume",
+            "buy_N_Vol"
+        )
+
+        sell_n = number(
+            row,
+            "sell_N_Volume",
+            "sellNVolume",
+            "sell_N_Vol"
+        )
+
+        result[ins_code] = {
+            "buy_i": buy_i,
+            "sell_i": sell_i,
+            "buy_n": buy_n,
+            "sell_n": sell_n,
+        }
 
     return result
 
 
-# ==========================================
-# دریافت اطلاعات حقیقی و حقوقی
-# ==========================================
-
-def get_client_types():
-
-    try:
-
-        raw = get_text(CLIENT_URL)
-
-        result = {}
-
-        for line in raw.split(";"):
-
-            if not line.strip():
-                continue
-
-            fields = line.split(",")
-
-            if len(fields) < 9:
-                continue
-
-            ins_code = fields[0].strip()
-
-            if not ins_code:
-                continue
-
-            buy_count = to_int(fields[1])
-            buy_volume = to_int(fields[3])
-
-            sell_count = to_int(fields[5])
-            sell_volume = to_int(fields[7])
-
-            result[ins_code] = {
-                "buy_count": buy_count,
-                "sell_count": sell_count,
-                "buy_volume": buy_volume,
-                "sell_volume": sell_volume,
-                "net": buy_volume - sell_volume
-            }
-
-        logging.info(
-            "تعداد اطلاعات حقیقی و حقوقی: %s",
-            len(result)
-        )
-
-        return result
-
-    except Exception as error:
-
-        logging.warning(
-            "دریافت اطلاعات حقیقی و حقوقی ناموفق بود: %s",
-            str(error)[:250]
-        )
-
-        return {}
+def fmt_price(value):
+    return f"{value:,.0f}" if value else "نامشخص"
 
 
-# ==========================================
-# دریافت دیده بان بازار
-# ==========================================
-
-def get_market_data():
-
-    raw = get_text(
-        MARKET_URL,
-        params={
-            "h": 0,
-            "r": 0
-        }
-    )
-
-    parts = raw.split("@")
-
-    if len(parts) < 5:
-
-        raise ValueError(
-            "ساختار پاسخ دیده بان بورس معتبر نیست. "
-            f"تعداد بخش ها: {len(parts)}"
-        )
-
-    raw_prices = parts[2]
-    raw_limits = parts[3]
-
-    logging.info(
-        "طول پاسخ خام: %s",
-        len(raw)
-    )
-
-    logging.info(
-        "طول اطلاعات قیمت: %s",
-        len(raw_prices)
-    )
-
-    logging.info(
-        "طول اطلاعات سفارش: %s",
-        len(raw_limits)
-    )
-
-    symbols = parse_market_rows(raw_prices)
-
-    order_book = parse_order_book(raw_limits)
-
-    traded = [
-        item for item in symbols
-        if item["volume"] > 0
-        and item["trades"] > 0
-    ]
-
-    logging.info(
-        "تعداد کل نمادهای خوانده شده: %s",
-        len(symbols)
-    )
-
-    logging.info(
-        "تعداد نمادهای دارای معامله: %s",
-        len(traded)
-    )
-
-    logging.info(
-        "تعداد نمادهای دارای اطلاعات سفارش: %s",
-        len(order_book)
-    )
-
-    if not symbols:
-
-        raise ValueError(
-            "هیچ نمادی از اطلاعات دیده بان قابل استخراج نبود. "
-            "احتمال تغییر ساختار اطلاعات TSETMC وجود دارد."
-        )
-
-    if not traded:
-
-        raise ValueError(
-            "نمادها دریافت شدند اما معامله ای ثبت نشده است. "
-            "بازار ممکن است بسته باشد یا اطلاعات معاملات در دسترس نباشد."
-        )
-
-    return traded, order_book
-
-
-# ==========================================
-# تحلیل بازار
-# ==========================================
-
-def analyze_market(symbols, order_book, client_types):
-
+def build_alerts(rows, client_data, state):
+    old_symbols = state.get("symbols", {})
+    new_symbols = {}
     alerts = []
 
-    for item in symbols:
-
-        signals = []
-        score = 0
-
+    for item in rows:
+        symbol = item["symbol"]
         code = item["ins_code"]
-        ratio = item["volume_ratio"]
-        change = item["change"]
 
-        # حجم نسبت به حجم مبنا
-        if ratio >= 1:
+        old = old_symbols.get(code, {})
 
-            signals.append(
-                f"حجم معامله به حجم مبنا: {ratio:.2f} برابر"
+        last = item["last"] or item["close"]
+        yesterday = item["yesterday"]
+
+        change_pct = (
+            ((last / yesterday) - 1) * 100
+            if last and yesterday else 0
+        )
+
+        previous_volume = number(old, "volume")
+        previous_delta = number(old, "delta_volume")
+
+        delta_volume = (
+            max(0.0, item["volume"] - previous_volume)
+            if previous_volume > 0 else 0.0
+        )
+
+        volume_ratio = (
+            delta_volume / previous_delta
+            if previous_delta > 0 else 0.0
+        )
+
+        if (
+            previous_delta > 0
+            and volume_ratio >= VOLUME_MULTIPLIER
+        ):
+            alerts.append(
+                f"📊 افزایش شتاب حجم: {symbol}\n"
+                f"حجم معامله‌شده در این بازه نسبت به "
+                f"بازه قبل: {volume_ratio:.1f} برابر"
             )
 
-            score += 1
-
-        if ratio >= 2:
-
-            signals.append(
-                "حجم معامله بیش از دو برابر حجم مبنا"
+        if yesterday and last and change_pct <= -2:
+            alerts.append(
+                f"🔻 افت قیمت: {symbol}\n"
+                f"آخرین قیمت: {fmt_price(last)} ریال\n"
+                f"تغییر نسبت به دیروز: {change_pct:.2f}%"
             )
 
-            score += 1
+        previous_sell_queue = number(
+            old, "sell_queue"
+        )
 
-        # تغییر قیمت
-        if change >= 2:
+        current_sell_queue = item["sell_queue"]
 
-            signals.append(
-                "افزایش قیمت بیش از دو درصد"
+        if (
+            previous_sell_queue > 0
+            and current_sell_queue >= 0
+            and item["low"] > 0
+            and last <= item["low"] * 1.005
+            and (
+                previous_sell_queue - current_sell_queue
+            ) / previous_sell_queue >= QUEUE_DROP_RATIO
+        ):
+            alerts.append(
+                f"🟠 کاهش صف فروش احتمالی: {symbol}\n"
+                f"صف فروش قبلی: "
+                f"{fmt_price(previous_sell_queue)} سهم\n"
+                f"صف فروش فعلی: "
+                f"{fmt_price(current_sell_queue)} سهم"
             )
 
-            score += 1
+        flow = client_data.get(code)
 
-        elif change <= -2:
-
-            signals.append(
-                "افت قیمت بیش از دو درصد"
+        if flow:
+            individual_net = (
+                flow["buy_i"] - flow["sell_i"]
             )
 
-            score += 1
+            legal_net = (
+                flow["buy_n"] - flow["sell_n"]
+            )
 
-        # ورود و خروج پول حقیقی
-        client = client_types.get(code)
-
-        if client:
-
-            net = client["net"]
-
-            if net > 0:
-
-                signals.append(
-                    f"خالص خرید حقیقی: {net:,.0f} سهم"
+            if individual_net > 0 and flow["sell_i"] > 0:
+                ratio = (
+                    flow["buy_i"] / flow["sell_i"]
                 )
 
-                score += 2
-
-            elif net < 0:
-
-                signals.append(
-                    f"خالص فروش حقیقی: {abs(net):,.0f} سهم"
-                )
-
-            buy_count = client["buy_count"]
-            sell_count = client["sell_count"]
-
-            if buy_count > 0 and sell_count > 0:
-
-                average_buy = (
-                    client["buy_volume"] / buy_count
-                )
-
-                average_sell = (
-                    client["sell_volume"] / sell_count
-                )
-
-                if average_sell > 0:
-
-                    power = average_buy / average_sell
-
-                    if power >= 2:
-
-                        signals.append(
-                            f"قدرت سرانه خریدار حقیقی: {power:.2f}"
-                        )
-
-                        score += 1
-
-        # بررسی سفارش های خرید و فروش
-        book = order_book.get(code)
-
-        if book:
-
-            buy = book["buy_total"]
-            sell = book["sell_total"]
-
-            if buy > 0 and sell > 0:
-
-                imbalance = buy / sell
-
-                if imbalance >= 2:
-
-                    signals.append(
-                        "حجم سفارش خرید در پنج سطح "
-                        "حداقل دو برابر فروش است"
+                if (
+                    ratio >= ACTOR_RATIO
+                    and individual_net >= 100_000
+                ):
+                    alerts.append(
+                        f"🟢 ورود پول حقیقی: {symbol}\n"
+                        f"خرید حقیقی: "
+                        f"{fmt_price(flow['buy_i'])} سهم\n"
+                        f"فروش حقیقی: "
+                        f"{fmt_price(flow['sell_i'])} سهم\n"
+                        f"قدرت خرید حجمی: {ratio:.2f}"
                     )
 
-                    score += 1
+            if legal_net > 0 and flow["sell_n"] > 0:
+                legal_ratio = (
+                    flow["buy_n"] / flow["sell_n"]
+                )
 
-                elif imbalance <= 0.5:
-
-                    signals.append(
-                        "حجم سفارش فروش در پنج سطح "
-                        "حداقل دو برابر خرید است"
+                if (
+                    legal_ratio >= ACTOR_RATIO
+                    and legal_net >= 100_000
+                ):
+                    alerts.append(
+                        f"👤 خرید خالص حقوقی: {symbol}\n"
+                        f"خرید حقوقی: "
+                        f"{fmt_price(flow['buy_n'])} سهم\n"
+                        f"فروش حقوقی: "
+                        f"{fmt_price(flow['sell_n'])} سهم"
                     )
 
-        if score >= 2 and signals:
+        new_symbols[code] = {
+            "volume": item["volume"],
+            "delta_volume": delta_volume,
+            "sell_queue": current_sell_queue,
+            "buy_queue": item["buy_queue"],
+            "last": last,
+            "symbol": symbol,
+            "updated": datetime.now(
+                timezone.utc
+            ).isoformat(),
+        }
 
-            alerts.append({
-                "symbol": item["symbol"],
-                "last": item["last"],
-                "change": change,
-                "volume": item["volume"],
-                "value": item["value"],
-                "score": score,
-                "signals": signals
-            })
-
-    alerts.sort(
-        key=lambda item: item["score"],
-        reverse=True
-    )
+    state["symbols"] = new_symbols
 
     return alerts
 
+def market_is_open():
+    # Tehran exchange session:
+    # Saturday to Wednesday, 09:00-12:30
 
-# ==========================================
-# تقسیم پیام تلگرام
-# ==========================================
+    now = datetime.now(
+        timezone.utc
+    ) + timedelta(hours=3, minutes=30)
 
-def split_message(message):
-
-    chunks = []
-    current = ""
-
-    for line in message.splitlines():
-
-        candidate = (
-            line if not current
-            else current + "\n" + line
-        )
-
-        if len(candidate) > MAX_MESSAGE:
-
-            if current:
-                chunks.append(current)
-
-            current = line[:MAX_MESSAGE]
-
-        else:
-            current = candidate
-
-    if current:
-        chunks.append(current)
-
-    return chunks
-
-
-# ==========================================
-# ارسال تلگرام
-# ==========================================
-
-def send_telegram(message):
-
-    if not BOT_TOKEN or not CHAT_ID:
-
-        logging.error(
-            "توکن یا شناسه چت تلگرام تنظیم نشده است."
-        )
-
-        return False
-
-    url = (
-        f"https://api.telegram.org/"
-        f"bot{BOT_TOKEN}/sendMessage"
+    return now.weekday() in (5, 6, 0, 1, 2) and (
+        (now.hour > 9 or (
+            now.hour == 9 and now.minute >= 0
+        ))
+        and
+        (now.hour < 12 or (
+            now.hour == 12 and now.minute <= 30
+        ))
     )
 
-    try:
-
-        for chunk in split_message(message):
-
-            response = session.post(
-                url,
-                json={
-                    "chat_id": CHAT_ID,
-                    "text": chunk,
-                    "disable_web_page_preview": True
-                },
-                timeout=25
-            )
-
-            response.raise_for_status()
-
-            result = response.json()
-
-            if not result.get("ok"):
-
-                raise RuntimeError(
-                    "تلگرام پیام را نپذیرفت: "
-                    + str(result)[:300]
-                )
-
-            time.sleep(0.3)
-
-        return True
-
-    except Exception:
-
-        logging.exception(
-            "ارسال پیام تلگرام ناموفق بود."
-        )
-
-        return False
-
-
-# ==========================================
-# ساخت گزارش
-# ==========================================
-
-def create_report(symbols, alerts):
-
-    now = datetime.now().strftime(
-        "%Y-%m-%d %H:%M UTC"
-    )
-
-    total_value = sum(
-        item["value"] for item in symbols
-    )
-
-    lines = [
-
-        "🎯 شکارچی بورس ایران",
-        "Shekar-bourse",
-        "━━━━━━━━━━━━━━━━━━",
-
-        f"🕒 زمان: {now}",
-
-        f"📊 نمادهای دارای معامله: {len(symbols):,}",
-
-        f"💰 ارزش معاملات ثبت شده: {total_value:,}",
-
-        f"🚨 تعداد هشدارها: {len(alerts)}",
-
-        "━━━━━━━━━━━━━━━━━━"
-    ]
-
-    if not alerts:
-
-        lines.append(
-            "در این نوبت هشدار قابل توجهی شناسایی نشد."
-        )
-
-    for item in alerts[:20]:
-
-        lines.extend([
-
-            "",
-
-            f"🔔 نماد: {item['symbol']}",
-
-            f"💵 آخرین قیمت: {item['last']:,}",
-
-            f"📈 تغییر قیمت: {item['change']:.2f}٪",
-
-            f"📦 حجم معاملات: {item['volume']:,}",
-
-            f"⭐ امتیاز بررسی: {item['score']}",
-
-            "نشانه ها:"
-        ])
-
-        for signal in item["signals"]:
-
-            lines.append(
-                f"▫️ {signal}"
-            )
-
-        lines.append(
-            "━━━━━━━━━━━━━━━━━━"
-        )
-
-    lines.append(
-        "⚠️ این گزارش سیگنال قطعی خرید یا فروش نیست."
-    )
-
-    lines.append(
-        "ℹ️ نسبت حجم به حجم مبنا، میانگین تاریخی حجم نیست."
-    )
-
-    return "\n".join(lines)
-
-
-# ==========================================
-# اجرای اصلی
-# ==========================================
 
 def main():
+    if not BOT_TOKEN or not CHAT_ID:
+        raise RuntimeError(
+            "GitHub Secrets BOT_TOKEN and CHAT_ID are required."
+        )
 
-    logging.info(
-        "شروع اسکن Shekar-bourse"
+    state = load_state()
+
+    if not market_is_open():
+        logging.info(
+            "Outside Tehran trading hours. Nothing to scan."
+        )
+        return
+
+    market_payload, market_host = get_json(
+        MARKET_PATH
     )
 
-    if not BOT_TOKEN or not CHAT_ID:
+    rows = parse_market_rows(
+        market_payload
+    )
 
+    if not rows:
         raise RuntimeError(
-            "توکن یا شناسه چت تلگرام در Secrets تنظیم نشده است."
+            "TSETMC market-watch response had no recognised symbols."
         )
+
+    client_data = {}
 
     try:
-
-        symbols, order_book = get_market_data()
-
-        client_types = get_client_types()
-
-        alerts = analyze_market(
-            symbols,
-            order_book,
-            client_types
+        client_payload, _ = get_json(
+            CLIENT_TYPE_PATH
         )
 
-        report = create_report(
-            symbols,
-            alerts
+        client_data = parse_client_rows(
+            client_payload
         )
 
-        if not send_telegram(report):
+    except Exception as exc:
+        logging.warning(
+            "Client-type data unavailable: %s",
+            exc
+        )
 
-            raise RuntimeError(
-                "گزارش بازار به تلگرام ارسال نشد."
-            )
+    alerts = build_alerts(
+        rows,
+        client_data,
+        state
+    )
 
+    state["last_success"] = datetime.now(
+        timezone.utc
+    ).isoformat()
+
+    state["last_host"] = market_host
+
+    save_state(state)
+
+    if alerts:
+        header = (
+            "🎯 SHEKAR-BOURSE | شکارچی بورس\n"
+            f"نمادهای بررسی‌شده: {len(rows)}\n"
+            f"منبع داده: {market_host}\n\n"
+        )
+
+        current = header
+
+        for alert in alerts:
+            if (
+                len(current) + len(alert) + 2
+                > MAX_TELEGRAM
+            ):
+                telegram(current)
+
+                current = (
+                    "🎯 ادامه هشدارهای شکارچی بورس\n\n"
+                )
+
+            current += alert + "\n\n"
+
+        if current.strip():
+            telegram(current)
+
+    else:
         logging.info(
-            "اسکن با موفقیت پایان یافت. "
-            "نمادها: %s | هشدارها: %s",
-            len(symbols),
-            len(alerts)
+            "Scan completed; no alert conditions met."
         )
 
-    except Exception as error:
+    logging.info(
+        "Scan completed. symbols=%s client_records=%s alerts=%s",
+        len(rows),
+        len(client_data),
+        len(alerts)
+    )
 
-        logging.exception(
-            "اسکن بازار با خطا متوقف شد."
-        )
-
-        send_telegram(
-            "⚠️ خطا در ربات شکارچی بورس\n"
-            f"شرح خطا: {str(error)[:700]}\n"
-            "لطفاً گزارش GitHub Actions را بررسی کنید."
-        )
-
-        raise
-
-
-# ==========================================
-# آخرین خط اجرای برنامه
-# ==========================================
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+
+    except Exception as error:
+        logging.exception(
+            "Scanner failed"
+        )
+
+        state = load_state()
+        now = time.time()
+
+        # Avoid repeated error messages.
+        if (
+            now - float(
+                state.get(
+                    "last_source_error_notice", 0
+                )
+            ) > 21600
+        ):
+            telegram(
+                "⚠️ شکارچی بورس نتوانست داده بازار را دریافت کند.\n"
+                "احتمال محدودیت دسترسی شبکه یا تغییر API وجود دارد.\n"
+                f"جزئیات: {str(error)[:900]}"
+            )
+
+            state["last_source_error_notice"] = now
+
+            save_state(state)
+
+        raise SystemExit(0)
